@@ -41,8 +41,11 @@ jobs:
     steps:
       - name: Sign and download artifact
         uses: signpath/github-action-submit-signing-request@v2.0
+        if: env.SIGNPATH_API_TOKEN != ''
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         with:
-          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          api-token: '${{ env.SIGNPATH_API_TOKEN }}'
           organization-id: '107b3de5-057b-42fc-a985-3546e4261775'
           project-slug: 'bloxstrap'
           signing-policy-slug: 'release-signing'
@@ -50,6 +53,15 @@ jobs:
           github-artifact-id: '${{ needs.build.outputs.artifact-id }}'
           wait-for-completion: true
           output-artifact-directory: 'release'
+
+      - name: Download unsigned artifact
+        if: env.SIGNPATH_API_TOKEN == ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: '${{ needs.build.outputs.artifact-id }}'
+          path: release
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       - name: Rename binaries
         run: mv release/Corestrap.exe Corestrap-${{ github.ref_name }}.exe
@@ -69,8 +81,11 @@ jobs:
     steps:
       - name: Sign and download artifact
         uses: signpath/github-action-submit-signing-request@v2.0
+        if: env.SIGNPATH_API_TOKEN != ''
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         with:
-          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          api-token: '${{ env.SIGNPATH_API_TOKEN }}'
           organization-id: '107b3de5-057b-42fc-a985-3546e4261775'
           project-slug: 'bloxstrap'
           signing-policy-slug: 'release-signing'
@@ -78,6 +93,15 @@ jobs:
           github-artifact-id: '${{ needs.build.outputs.artifact-id }}'
           wait-for-completion: true
           output-artifact-directory: 'release'
+
+      - name: Download unsigned artifact
+        if: env.SIGNPATH_API_TOKEN == ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: '${{ needs.build.outputs.artifact-id }}'
+          path: release
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       - name: Rename binaries
         run: mv release/Corestrap.exe Corestrap-${{ github.ref_name }}.exe
