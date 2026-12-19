@@ -102,18 +102,18 @@ namespace Bloxstrap.Models.Entities
             const string LOG_IDENT = "ActivityData::QueryServerLocation";
 
             if (!MachineAddressValid)
-                throw new InvalidOperationException($"Machine address is invalid ({MachineAddress})");
+            {
+                App.Logger.WriteLine(LOG_IDENT, $"Machine address is invalid ({MachineAddress})");
+                return null;
+            }
 
             await serverQuerySemaphore.WaitAsync();
 
-            if (GlobalCache.ServerLocation.TryGetValue(MachineAddress, out string? location))
-            {
-                serverQuerySemaphore.Release();
-                return location;
-            }
-
             try
             {
+                if (GlobalCache.ServerLocation.TryGetValue(MachineAddress, out string? location))
+                    return location;
+
                 var ipInfo = await Http.GetJson<IPInfoResponse>($"https://ipinfo.io/{MachineAddress}/json");
 
                 if (string.IsNullOrEmpty(ipInfo.City))
@@ -125,15 +125,15 @@ namespace Bloxstrap.Models.Entities
                     location = $"{ipInfo.City}, {ipInfo.Region}, {ipInfo.Country}";
 
                 GlobalCache.ServerLocation[MachineAddress] = location;
-                serverQuerySemaphore.Release();
+
+                return location;
             }
             catch (Exception ex)
             {
                 App.Logger.WriteLine(LOG_IDENT, $"Failed to get server location for {MachineAddress}");
                 App.Logger.WriteException(LOG_IDENT, ex);
 
-                GlobalCache.ServerLocation[MachineAddress] = location;
-                serverQuerySemaphore.Release();
+                // don't cache failures, so a later query can succeed
 
                 /*Frontend.ShowConnectivityDialog(
                     string.Format(Strings.Dialog_Connectivity_UnableToConnect, "ipinfo.io"),
@@ -141,9 +141,13 @@ namespace Bloxstrap.Models.Entities
                     MessageBoxImage.Warning,
                     ex
                 );*/
-            }
 
-            return location;
+                return null;
+            }
+            finally
+            {
+                serverQuerySemaphore.Release();
+            }
         }
 
         public override string ToString() => $"{PlaceId}/{JobId}";

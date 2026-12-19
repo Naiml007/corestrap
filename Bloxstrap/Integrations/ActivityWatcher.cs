@@ -60,6 +60,21 @@ namespace Bloxstrap.Integrations
         {
             const string LOG_IDENT = "ActivityWatcher::Start";
 
+            try
+            {
+                await StartReadingLogs();
+            }
+            catch (Exception ex)
+            {
+                App.Logger.WriteLine(LOG_IDENT, "Stopped reading logs due to an exception");
+                App.Logger.WriteException(LOG_IDENT, ex);
+            }
+        }
+
+        private async Task StartReadingLogs()
+        {
+            const string LOG_IDENT = "ActivityWatcher::Start";
+
             // okay, here's the process:
             //
             // - tail the latest log file from %localappdata%\roblox\logs
@@ -77,22 +92,40 @@ namespace Bloxstrap.Integrations
             {
                 string logDirectory = Path.Combine(Paths.LocalAppData, "Roblox\\logs");
 
-                if (!Directory.Exists(logDirectory))
-                    return;
-
                 // we need to make sure we're fetching the absolute latest log file
                 // if roblox doesn't start quickly enough, we can wind up fetching the previous log file
                 // good rule of thumb is to find a log file that was created in the last 15 seconds or so
 
                 App.Logger.WriteLine(LOG_IDENT, "Opening Roblox log file...");
 
+                // wait for the Roblox logs directory and a Player log file to appear instead of throwing
+                // when they don't exist yet (which would stop the watcher forever)
                 while (true)
                 {
-                    logFileInfo = new DirectoryInfo(logDirectory)
+                    if (IsDisposed)
+                        return;
+
+                    if (!Directory.Exists(logDirectory))
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, "Roblox log directory does not exist yet, waiting...");
+                        await Task.Delay(1000);
+                        continue;
+                    }
+
+                    FileInfo[] logFiles = new DirectoryInfo(logDirectory)
                         .GetFiles()
                         .Where(x => x.Name.Contains("Player", StringComparison.OrdinalIgnoreCase) && x.CreationTime <= DateTime.Now)
                         .OrderByDescending(x => x.CreationTime)
-                        .First();
+                        .ToArray();
+
+                    if (logFiles.Length == 0)
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, "Could not find a Roblox Player log file yet, waiting...");
+                        await Task.Delay(1000);
+                        continue;
+                    }
+
+                    logFileInfo = logFiles[0];
 
                     if (logFileInfo.CreationTime.AddSeconds(15) > DateTime.Now)
                         break;
@@ -121,9 +154,21 @@ namespace Bloxstrap.Integrations
                 string? log = await streamReader.ReadLineAsync();
 
                 if (log is null)
+                {
                     await Task.Delay(1000);
+                }
                 else
-                    ReadLogEntry(log);
+                {
+                    try
+                    {
+                        ReadLogEntry(log);
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, "Failed to read log entry");
+                        App.Logger.WriteException(LOG_IDENT, ex);
+                    }
+                }
             }
         }
 
@@ -175,15 +220,21 @@ namespace Bloxstrap.Integrations
                 {
                     Match match = Regex.Match(logMessage, GameJoiningEntryPattern);
 
-                    if (match.Groups.Count != 4)
+                    if (!match.Success)
                     {
                         App.Logger.WriteLine(LOG_IDENT, $"Failed to assert format for game join entry");
                         App.Logger.WriteLine(LOG_IDENT, logMessage);
                         return;
                     }
 
+                    if (!Int64.TryParse(match.Groups[2].Value, out long placeId))
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, "Failed to parse place id for game join entry");
+                        return;
+                    }
+
                     InGame = false;
-                    Data.PlaceId = long.Parse(match.Groups[2].Value);
+                    Data.PlaceId = placeId;
                     Data.JobId = match.Groups[1].Value;
                     Data.MachineAddress = match.Groups[3].Value;
 
@@ -213,19 +264,25 @@ namespace Bloxstrap.Integrations
                 {
                     var match = Regex.Match(logMessage, GameJoiningUniversePattern);
 
-                    if (match.Groups.Count != 3)
+                    if (!match.Success)
                     {
                         App.Logger.WriteLine(LOG_IDENT, "Failed to assert format for game join universe entry");
                         App.Logger.WriteLine(LOG_IDENT, logMessage);
                         return;
                     }
 
-                    Data.UniverseId = Int64.Parse(match.Groups[1].Value);
-                    Data.UserId = Int64.Parse(match.Groups[2].Value);
+                    if (!Int64.TryParse(match.Groups[1].Value, out long universeId) || !Int64.TryParse(match.Groups[2].Value, out long userId))
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, "Failed to parse universe/user id for game join universe entry");
+                        return;
+                    }
+
+                    Data.UniverseId = universeId;
+                    Data.UserId = userId;
 
                     var loadTimeMatch = Regex.Match(logMessage, GameJoinReferralPattern);
 
-                    if (loadTimeMatch.Groups.Count == 2)
+                    if (loadTimeMatch.Success)
                     {
                         string referral = loadTimeMatch.Groups[1].Value;
 
@@ -245,7 +302,7 @@ namespace Bloxstrap.Integrations
                 {
                     var match = Regex.Match(logMessage, GameJoiningUDMUXPattern);
 
-                    if (match.Groups.Count != 3 || match.Groups[2].Value != Data.MachineAddress)
+                    if (!match.Success || match.Groups[2].Value != Data.MachineAddress)
                     {
                         App.Logger.WriteLine(LOG_IDENT, "Failed to assert format for game join UDMUX entry");
                         App.Logger.WriteLine(LOG_IDENT, logMessage);
@@ -307,7 +364,7 @@ namespace Bloxstrap.Integrations
                 {
                     var match = Regex.Match(logMessage, GameMessageEntryPattern);
 
-                    if (match.Groups.Count != 2)
+                    if (!match.Success)
                     {
                         App.Logger.WriteLine(LOG_IDENT, $"Failed to assert format for RPC message entry");
                         App.Logger.WriteLine(LOG_IDENT, logMessage);

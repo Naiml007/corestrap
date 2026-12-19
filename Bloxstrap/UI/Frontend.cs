@@ -35,7 +35,19 @@ namespace Bloxstrap.UI
             if (App.LaunchSettings.QuietFlag.Active)
                 return;
 
-            Application.Current.Dispatcher.Invoke(() =>
+            var dispatcher = Application.Current?.Dispatcher;
+
+            // Application.Current is null once the app is shutting down; invoking would throw/hang (#6771/#6717)
+            if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+                return;
+
+            if (dispatcher.CheckAccess())
+            {
+                new ExceptionDialog(exception).ShowDialog();
+                return;
+            }
+
+            dispatcher.Invoke(() =>
             {
                 new ExceptionDialog(exception).ShowDialog();
             });

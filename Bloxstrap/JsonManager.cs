@@ -70,6 +70,17 @@
                 App.Logger.WriteLine(LOG_IDENT, "Failed to load!");
                 App.Logger.WriteException(LOG_IDENT, ex);
 
+                try
+                {
+                    if (File.Exists(FileLocation))
+                        File.Copy(FileLocation, FileLocation + ".bak", true);
+                }
+                catch (Exception copyEx) when (copyEx is IOException or UnauthorizedAccessException)
+                {
+                    App.Logger.WriteLine(LOG_IDENT, $"Failed to create backup file: {FileLocation}.bak");
+                    App.Logger.WriteException(LOG_IDENT, copyEx);
+                }
+
                 if (alertFailure)
                 {
                     string message = "";
@@ -81,17 +92,6 @@
 
                     if (!String.IsNullOrEmpty(message))
                         Frontend.ShowMessageBox($"{message}\n\n{ex.Message}", System.Windows.MessageBoxImage.Warning);
-
-                    try
-                    {
-                        // Create a backup of loaded file
-                        File.Copy(FileLocation, FileLocation + ".bak", true);
-                    }
-                    catch (Exception copyEx)
-                    {
-                        App.Logger.WriteLine(LOG_IDENT, $"Failed to create backup file: {FileLocation}.bak");
-                        App.Logger.WriteException(LOG_IDENT, copyEx);
-                    }
                 }
 
                 Loaded = true;
@@ -107,13 +107,18 @@
             
             App.Logger.WriteLine(LOG_IDENT, $"Saving to {FileLocation}...");
 
-            Directory.CreateDirectory(Path.GetDirectoryName(FileLocation)!);
-
+            string? tempLocation = null;
             try
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(FileLocation)!);
+
                 string contents = JsonSerializer.Serialize(Prop, new JsonSerializerOptions { WriteIndented = true });
 
-                File.WriteAllText(FileLocation, contents);
+                // write to a temp file first so a crash mid-write can't leave truncated JSON behind
+                tempLocation = FileLocation + "." + Guid.NewGuid().ToString("N") + ".tmp";
+
+                File.WriteAllText(tempLocation, contents);
+                File.Move(tempLocation, FileLocation, true);
 
                 LastFileHash = MD5Hash.FromString(contents);
             }
@@ -121,6 +126,16 @@
             {
                 App.Logger.WriteLine(LOG_IDENT, "Failed to save");
                 App.Logger.WriteException(LOG_IDENT, ex);
+
+                try
+                {
+                    if (tempLocation is not null && File.Exists(tempLocation))
+                        File.Delete(tempLocation);
+                }
+                catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
+                {
+                    App.Logger.WriteException(LOG_IDENT, cleanupEx);
+                }
 
                 string errorMessage = string.Format(Resources.Strings.Bootstrapper_JsonManagerSaveFailed, ClassName, ex.Message);
                 Frontend.ShowMessageBox(errorMessage, System.Windows.MessageBoxImage.Warning);
@@ -167,7 +182,14 @@
             if (string.IsNullOrEmpty(LastFileHash) && File.Exists(FileLocation))
                 return true;
 
-            return LastFileHash != MD5Hash.FromFile(FileLocation);
+            try
+            {
+                return LastFileHash != MD5Hash.FromFile(FileLocation);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return true;
+            }
         }
     }
 

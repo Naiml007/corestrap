@@ -58,7 +58,10 @@ namespace Bloxstrap.UI
         {
             if (_activityWatcher is null)
                 return;
-            
+
+            if (!_activityWatcher.Data.MachineAddressValid)
+                return;
+
             string? serverLocation = await _activityWatcher.Data.QueryServerLocation();
 
             if (string.IsNullOrEmpty(serverLocation))

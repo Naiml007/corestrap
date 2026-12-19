@@ -60,10 +60,12 @@ namespace Bloxstrap
             {
                 if (Prop.ContainsKey(key))
                 {
-                    if (key == Prop[key].ToString())
+                    object? currentValue = Prop[key];
+
+                    if (currentValue is not null && currentValue.ToString() == value.ToString())
                         return;
 
-                    App.Logger.WriteLine(LOG_IDENT, $"Changing of '{key}' from '{Prop[key]}' to '{value}' is pending");
+                    App.Logger.WriteLine(LOG_IDENT, $"Changing of '{key}' from '{currentValue}' to '{value}' is pending");
                 }
                 else
                 {
@@ -130,6 +132,10 @@ namespace Bloxstrap
         public override void Save()
         {
             // convert all flag values to strings before saving
+
+            // hand-edited JSON can contain null values, which would throw on ToString()
+            foreach (var key in Prop.Where(x => x.Value is null).Select(x => x.Key).ToList())
+                Prop.Remove(key);
 
             foreach (var pair in Prop)
                 Prop[pair.Key] = pair.Value.ToString()!;

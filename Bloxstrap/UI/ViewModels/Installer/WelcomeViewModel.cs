@@ -22,10 +22,19 @@
 
             if (releaseInfo is not null)
             {
-                if (Utilities.CompareVersions(App.Version, releaseInfo.TagName) == VersionComparison.LessThan)
+                try
                 {
-                    VersionNotice = String.Format(Strings.Installer_Welcome_UpdateNotice, App.Version, releaseInfo.TagName.Replace("v", ""));
-                    OnPropertyChanged(nameof(VersionNotice));
+                    if (Utilities.CompareVersions(App.Version, releaseInfo.TagName) == VersionComparison.LessThan)
+                    {
+                        VersionNotice = String.Format(Strings.Installer_Welcome_UpdateNotice, App.Version, releaseInfo.TagName.Replace("v", ""));
+                        OnPropertyChanged(nameof(VersionNotice));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // a malformed tag must not block the installer
+                    App.Logger.WriteLine("WelcomeViewModel::DoChecks", "Failed to compare versions, skipping update notice");
+                    App.Logger.WriteException("WelcomeViewModel::DoChecks", ex);
                 }
             }
 

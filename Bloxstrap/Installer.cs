@@ -100,7 +100,9 @@ namespace Bloxstrap
             App.State.Load(false);
             App.FastFlags.Load(false);
 
-            App.Settings.Prop.EnableAnalytics = EnableAnalytics;
+            // don't let a portable/implicit install silently flip the user's existing analytics preference
+            if (!IsImplicitInstall)
+                App.Settings.Prop.EnableAnalytics = EnableAnalytics;
 
             App.Settings.Save();
 
@@ -317,8 +319,21 @@ namespace Bloxstrap
             if (deleteFolder)
                 cleanupSequence.Add(() => Directory.Delete(Paths.Base, true));
 
+            // only remove what Corestrap itself created here; the rest of the folder may hold user data
+            // (logs are watched/created by us, everything else belongs to Roblox)
             if (!playerStillInstalled && !studioStillInstalled && Directory.Exists(robloxFolder))
-                cleanupSequence.Add(() => Directory.Delete(robloxFolder, true));
+            {
+                cleanupSequence.Add(() =>
+                {
+                    string logsFolder = Path.Combine(robloxFolder, "logs");
+
+                    if (Directory.Exists(logsFolder))
+                        Directory.Delete(logsFolder, true);
+
+                    if (!Directory.EnumerateFileSystemEntries(robloxFolder).Any())
+                        Directory.Delete(robloxFolder);
+                });
+            }
 
             cleanupSequence.Add(() => Registry.CurrentUser.DeleteSubKey(App.UninstallKey));
 

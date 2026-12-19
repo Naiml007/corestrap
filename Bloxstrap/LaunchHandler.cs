@@ -223,7 +223,8 @@ namespace Bloxstrap
                 App.Terminate(ErrorCode.ERROR_FILE_NOT_FOUND);
             }
 
-            if (App.Settings.Prop.ConfirmLaunches && launchMode != LaunchMode.Studio && Mutex.TryOpenExisting("ROBLOX_singletonMutex", out var _))
+            // Studio auth is a protocol callback into an existing Studio sign-in flow; prompting/declining would break it (#6787).
+            if (App.Settings.Prop.ConfirmLaunches && launchMode != LaunchMode.Studio && launchMode != LaunchMode.StudioAuth && Mutex.TryOpenExisting("ROBLOX_singletonMutex", out var _))
             {
                 // this currently doesn't work very well since it relies on checking the existence of the singleton mutex
                 // which often hangs around for a few seconds after the window closes
@@ -243,7 +244,8 @@ namespace Bloxstrap
             App.Bootstrapper = new Bootstrapper(launchMode);
             IBootstrapperDialog? dialog = null;
 
-            if (!App.LaunchSettings.QuietFlag.Active)
+            // Studio auth is a background protocol handoff; showing the bootstrapper steals focus and confuses users (#6787).
+            if (!App.LaunchSettings.QuietFlag.Active && launchMode != LaunchMode.StudioAuth)
             {
                 App.Logger.WriteLine(LOG_IDENT, "Initializing bootstrapper dialog");
                 dialog = App.Settings.Prop.BootstrapperStyle.GetNew();

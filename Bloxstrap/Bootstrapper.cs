@@ -151,7 +151,7 @@ namespace Bloxstrap
             string message = Strings.Dialog_Connectivity_BadConnection;
 
             if (exception is AggregateException)
-                exception = exception.InnerException!;
+                exception = exception.InnerException ?? exception;
 
             // https://gist.github.com/pizzaboxer/4b58303589ee5b14cc64397460a8f386
             if (exception is HttpRequestException && exception.InnerException is null)
@@ -263,6 +263,13 @@ namespace Bloxstrap
                     {
                         // I am Forced Upgrade, killer of Background Updates
                         Utilities.KillBackgroundUpdater();
+
+                        // give the background updater time to actually exit before touching the same files
+                        DateTime killStartTime = DateTime.Now;
+
+                        while (Utilities.DoesMutexExist(BackgroundUpdaterMutexName) && DateTime.Now - killStartTime < TimeSpan.FromSeconds(10))
+                            await Task.Delay(250);
+
                         backgroundUpdaterMutexOpen = false;
                     }
                    
@@ -330,7 +337,7 @@ namespace Bloxstrap
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant
             );
 
-            if (match.Groups.Count == 2)
+            if (match.Success)
             {
                 App.Logger.WriteLine(LOG_IDENT, "Got from launch URI");
                 return match.Groups[1].Value.ToLowerInvariant();
@@ -497,6 +504,13 @@ namespace Bloxstrap
                 return false;
             }
 
+            // Auth callbacks must not trigger background updates or spawn an unsupported StudioAuth updater process (#6787).
+            if (_launchMode == LaunchMode.StudioAuth)
+            {
+                App.Logger.WriteLine(LOG_IDENT, "Not eligible: Studio auth callback");
+                return false;
+            }
+
             if (!App.Settings.Prop.BackgroundUpdatesEnabled)
             {
                 App.Logger.WriteLine(LOG_IDENT, "Not eligible: Background updates disabled");
@@ -579,62 +593,110 @@ namespace Bloxstrap
             }
 
             string? logFileName = null;
+            FileSystemWatcher? logWatcher = null;
 
-            string rbxDir = Path.Combine(Paths.LocalAppData, "Roblox");
-            if (!Directory.Exists(rbxDir))
-                Directory.CreateDirectory(rbxDir);
+            using var logCreatedEvent = new AutoResetEvent(false);
 
-            string rbxLogDir = Path.Combine(rbxDir, "logs");
-            if (!Directory.Exists(rbxLogDir))
-                Directory.CreateDirectory(rbxLogDir);
-
-            var logWatcher = new FileSystemWatcher()
+            try
             {
-                Path = rbxLogDir,
-                Filter = "*.log",
-                EnableRaisingEvents = true
-            };
+                string rbxDir = Path.Combine(Paths.LocalAppData, "Roblox");
+                if (!Directory.Exists(rbxDir))
+                    Directory.CreateDirectory(rbxDir);
 
-            var logCreatedEvent = new AutoResetEvent(false);
+                string rbxLogDir = Path.Combine(rbxDir, "logs");
+                if (!Directory.Exists(rbxLogDir))
+                    Directory.CreateDirectory(rbxLogDir);
 
-            logWatcher.Created += (_, e) =>
+                var watcher = new FileSystemWatcher()
+                {
+                    Path = rbxLogDir,
+                    Filter = "*.log"
+                };
+
+                watcher.Created += (_, e) =>
+                {
+                    try
+                    {
+                        watcher.EnableRaisingEvents = false;
+                        logFileName = e.FullPath;
+                        logCreatedEvent.Set();
+                    }
+                    catch (ObjectDisposedException) { }
+                };
+
+                logWatcher = watcher;
+                watcher.EnableRaisingEvents = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                logWatcher.EnableRaisingEvents = false;
-                logFileName = e.FullPath;
-                logCreatedEvent.Set();
-            };
+                // failing to watch the log directory must not block launching Roblox (#6671/#6644/#6642)
+                App.Logger.WriteLine(LOG_IDENT, "Failed to watch Roblox log directory");
+                App.Logger.WriteException(LOG_IDENT, ex);
+                logWatcher?.Dispose();
+                logWatcher = null;
+            }
 
             // v2.2.0 - byfron will trip if we keep a process handle open for over a minute, so we're doing this now
             try
             {
-                using var process = Process.Start(startInfo)!;
-                _appPid = process.Id;
+                using var process = Process.Start(startInfo);
+                if (process is not null)
+                    _appPid = process.Id;
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
             {
                 // 1223 = ERROR_CANCELLED, gets thrown if a UAC prompt is cancelled
                 return;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // attempt a reinstall on next launch
-                File.Delete(AppData.ExecutablePath);
-                throw;
+                if (ex is not Win32Exception win32Ex)
+                    throw;
+
+                // attempt a reinstall on next launch, but only when the executable itself is missing or corrupt
+                if (win32Ex.NativeErrorCode is 2 or 3 or 193)
+                {
+                    try
+                    {
+                        File.Delete(AppData.ExecutablePath);
+                    }
+                    catch (Exception deleteEx)
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, "Failed to delete executable for reinstall");
+                        App.Logger.WriteException(LOG_IDENT, deleteEx);
+                    }
+                }
+
+                // starting the client failed; report it instead of crashing with an unhandled exception (#6743/#6705/#6791)
+                App.Logger.WriteLine(LOG_IDENT, $"Failed to start Roblox ({win32Ex.NativeErrorCode})");
+                App.Logger.WriteException(LOG_IDENT, ex);
+                Frontend.ShowPlayerErrorDialog();
+                return;
             }
 
             App.Logger.WriteLine(LOG_IDENT, $"Started Roblox (PID {_appPid}), waiting for log file");
 
-            logCreatedEvent.WaitOne(TimeSpan.FromSeconds(15));
+            if (logWatcher is not null)
+            {
+                try
+                {
+                    logCreatedEvent.WaitOne(TimeSpan.FromSeconds(15));
+                }
+                finally
+                {
+                    logWatcher.Dispose();
+                }
 
-            if (String.IsNullOrEmpty(logFileName))
-            {
-                App.Logger.WriteLine(LOG_IDENT, "Unable to identify log file");
-                Frontend.ShowPlayerErrorDialog();
-                return;
-            }
-            else
-            {
-                App.Logger.WriteLine(LOG_IDENT, $"Got log file as {logFileName}");
+                if (String.IsNullOrEmpty(logFileName))
+                {
+                    App.Logger.WriteLine(LOG_IDENT, "Unable to identify log file");
+                    Frontend.ShowPlayerErrorDialog();
+                    return;
+                }
+                else
+                {
+                    App.Logger.WriteLine(LOG_IDENT, $"Got log file as {logFileName}");
+                }
             }
 
             _mutex?.ReleaseAsync();
@@ -782,8 +844,19 @@ namespace Bloxstrap
             if (releaseInfo is null)
                 return false;
 
-            var versionComparison = Utilities.CompareVersions(App.Version, releaseInfo.TagName);
+            VersionComparison versionComparison;
 
+            try
+            {
+                versionComparison = Utilities.CompareVersions(App.Version, releaseInfo.TagName);
+            }
+            catch (Exception ex)
+            {
+                // a malformed tag must not crash the launch; just skip the update
+                App.Logger.WriteLine(LOG_IDENT, "Failed to compare versions, assuming no update");
+                App.Logger.WriteException(LOG_IDENT, ex);
+                return false;
+            }
             // check if we aren't using a deployed build, so we can update to one if a new version comes out
             if (App.IsProductionBuild && versionComparison == VersionComparison.Equal || versionComparison == VersionComparison.GreaterThan)
             {
@@ -820,10 +893,26 @@ namespace Bloxstrap
                 
                 if (!File.Exists(downloadLocation))
                 {
-                    var response = await App.HttpClient.GetAsync(asset.BrowserDownloadUrl);
+                    string partialLocation = downloadLocation + ".part";
 
-                    await using var fileStream = new FileStream(downloadLocation, FileMode.OpenOrCreate, FileAccess.Write);
-                    await response.Content.CopyToAsync(fileStream);
+                    try
+                    {
+                        var response = await App.HttpClient.GetAsync(asset.BrowserDownloadUrl);
+                        response.EnsureSuccessStatusCode();
+
+                        await using (var fileStream = new FileStream(partialLocation, FileMode.Create, FileAccess.Write))
+                            await response.Content.CopyToAsync(fileStream);
+
+                        File.Move(partialLocation, downloadLocation, true);
+                    }
+                    catch (Exception)
+                    {
+                        // a truncated download must not be treated as a valid update next launch
+                        if (File.Exists(partialLocation))
+                            File.Delete(partialLocation);
+
+                        throw;
+                    }
                 }
 #endif
 
@@ -964,14 +1053,20 @@ namespace Bloxstrap
 
             foreach (Process process in processes)
             {
-                try
+                using (process)
                 {
-                    process.Kill();
-                }
-                catch (Exception ex)
-                {
-                    App.Logger.WriteLine(LOG_IDENT, $"Failed to close process {process.Id}");
-                    App.Logger.WriteException(LOG_IDENT, ex);
+                    try
+                    {
+                        process.Kill();
+
+                        if (!process.WaitForExit(5000))
+                            App.Logger.WriteLine(LOG_IDENT, $"Timed out waiting for process {process.Id} to exit");
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, $"Failed to close process {process.Id}");
+                        App.Logger.WriteException(LOG_IDENT, ex);
+                    }
                 }
             }
         }
@@ -980,22 +1075,36 @@ namespace Bloxstrap
         {
             const string LOG_IDENT = "Bootstrapper::GracefullyCloseRobloxInstances";
 
+            // don't hang forever if the user leaves a modal dialog open in studio
+            DateTime startTime = DateTime.Now;
+            TimeSpan timeout = TimeSpan.FromSeconds(30);
+
             while (true)
             {
                 Process[] processes = Process.GetProcessesByName(AppData.ProcessName);
                 if (processes.Length == 0)
                     break;
 
+                if (DateTime.Now - startTime > timeout)
+                {
+                    App.Logger.WriteLine(LOG_IDENT, "Timed out waiting for Roblox to close, force killing");
+                    KillRobloxInstances();
+                    break;
+                }
+
                 foreach (Process process in processes)
                 {
-                    try
+                    using (process)
                     {
-                        process.CloseMainWindow();
-                    }
-                    catch (Exception ex)
-                    {
-                        App.Logger.WriteLine(LOG_IDENT, $"Failed to close process {process.Id}");
-                        App.Logger.WriteException(LOG_IDENT, ex);
+                        try
+                        {
+                            process.CloseMainWindow();
+                        }
+                        catch (Exception ex)
+                        {
+                            App.Logger.WriteLine(LOG_IDENT, $"Failed to close process {process.Id}");
+                            App.Logger.WriteException(LOG_IDENT, ex);
+                        }
                     }
                 }
 
@@ -1024,9 +1133,10 @@ namespace Bloxstrap
             {
                 SetStatus(Strings.Bootstrapper_Status_ShuttingDown);
 
-                if (IsStudioLaunch)
+                // StudioAuth is a protocol callback into a running Studio session; closing Studio would break sign-in (#6787).
+                if (_launchMode == LaunchMode.Studio)
                     await GracefullyCloseRobloxInstances();
-                else
+                else if (_launchMode == LaunchMode.Player)
                     KillRobloxInstances();
 
                 if (_cancelTokenSource.IsCancellationRequested)
@@ -1035,14 +1145,34 @@ namespace Bloxstrap
                 // get a fully clean install
                 if (Directory.Exists(_latestVersionDirectory))
                 {
-                    try
+                    const int maxDeleteTries = 5;
+
+                    for (int i = 1; i <= maxDeleteTries; i++)
                     {
-                        Directory.Delete(_latestVersionDirectory, true);
-                    }
-                    catch (Exception ex)
-                    {
-                        App.Logger.WriteLine(LOG_IDENT, "Failed to delete the latest version directory");
-                        App.Logger.WriteException(LOG_IDENT, ex);
+                        try
+                        {
+                            Filesystem.AssertReadOnlyDirectory(_latestVersionDirectory);
+                            Directory.Delete(_latestVersionDirectory, true);
+                            break;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            App.Logger.WriteLine(LOG_IDENT, $"Failed to delete the latest version directory ({i}/{maxDeleteTries})");
+                            App.Logger.WriteException(LOG_IDENT, ex);
+
+                            if (i >= maxDeleteTries)
+                                throw;
+
+                            // give any transient lock (antivirus, previous instance) time to release
+                            try
+                            {
+                                await Task.Delay(1000, _cancelTokenSource.Token);
+                            }
+                            catch (TaskCanceledException)
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -1053,6 +1183,16 @@ namespace Bloxstrap
                 SetStatus(Strings.Bootstrapper_Status_Upgrading);
 
             Directory.CreateDirectory(_latestVersionDirectory);
+
+            try
+            {
+                Filesystem.AssertReadOnlyDirectory(_latestVersionDirectory);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                App.Logger.WriteLine(LOG_IDENT, "Failed to clear read-only attributes on the latest version directory");
+                App.Logger.WriteException(LOG_IDENT, ex);
+            }
 
             var cachedPackageHashes = Directory.GetFiles(Paths.Downloads).Select(x => Path.GetFileName(x));
 
@@ -1079,14 +1219,17 @@ namespace Bloxstrap
 
                 // compute total bytes to download
                 int totalPackedSize = _versionPackageManifest.Sum(package => package.PackedSize);
-                _progressIncrement = (double)ProgressBarMaximum / totalPackedSize;
 
                 if (Dialog is WinFormsDialogBase)
                     _taskbarProgressMaximum = (double)TaskbarProgressMaximumWinForms;
                 else
                     _taskbarProgressMaximum = (double)TaskbarProgressMaximumWpf;
 
-                _taskbarProgressIncrement = _taskbarProgressMaximum / (double)totalPackedSize;
+                if (totalPackedSize > 0)
+                {
+                    _progressIncrement = (double)ProgressBarMaximum / totalPackedSize;
+                    _taskbarProgressIncrement = _taskbarProgressMaximum / (double)totalPackedSize;
+                }
             }
 
             var extractionTasks = new List<Task>();
@@ -1133,7 +1276,7 @@ namespace Bloxstrap
                 if (hklmKey is not null || hkcuKey is not null)
                 {
                     // reset prompt state if the user has it installed
-                    App.State.Prop.PromptWebView2Install = true;
+                    App.State.Prop.PromptWebView2Install = false;
                 }   
                 else
                 {
@@ -1222,7 +1365,7 @@ namespace Bloxstrap
 
             AppData.DistributionState.Size = distributionSize;
 
-            int totalSize = App.PlayerState.Prop.Size + App.PlayerState.Prop.Size;
+            int totalSize = App.PlayerState.Prop.Size + App.StudioState.Prop.Size;
 
             using (var uninstallKey = Registry.CurrentUser.CreateSubKey(App.UninstallKey))
             {
@@ -1266,7 +1409,15 @@ namespace Bloxstrap
             App.Logger.WriteLine(LOG_IDENT, "Checking file mods...");
 
             // manifest has been moved to State.json
-            File.Delete(Path.Combine(Paths.Base, "ModManifest.txt"));
+            try
+            {
+                File.Delete(Path.Combine(Paths.Base, "ModManifest.txt"));
+            }
+            catch (Exception ex)
+            {
+                App.Logger.WriteLine(LOG_IDENT, "Failed to delete legacy ModManifest.txt");
+                App.Logger.WriteException(LOG_IDENT, ex);
+            }
 
             List<string> modFolderFiles = new();
 
@@ -1305,16 +1456,28 @@ namespace Bloxstrap
 
                     App.Logger.WriteLine(LOG_IDENT, $"Setting font for {jsonFilename}");
 
-                    var fontFamilyData = JsonSerializer.Deserialize<FontFamily>(File.ReadAllText(jsonFilePath));
+                    FontFamily? fontFamilyData;
 
-                    if (fontFamilyData is null)
+                    try
+                    {
+                        fontFamilyData = JsonSerializer.Deserialize<FontFamily>(File.ReadAllText(jsonFilePath));
+                    }
+                    catch (Exception ex)
+                    {
+                        // a malformed font manifest must not crash applying modifications (#6775)
+                        App.Logger.WriteLine(LOG_IDENT, $"Failed to parse font manifest {jsonFilename}");
+                        App.Logger.WriteException(LOG_IDENT, ex);
+                        continue;
+                    }
+
+                    if (fontFamilyData?.Faces is null)
                         continue;
 
                     bool shouldWrite = false;
 
                     foreach (var fontFace in fontFamilyData.Faces)
                     {
-                        if (fontFace.AssetId != path)
+                        if (fontFace is not null && fontFace.AssetId != path)
                         {
                             fontFace.AssetId = path;
                             shouldWrite = true;
@@ -1405,8 +1568,19 @@ namespace Bloxstrap
 
                     string versionFileLocation = Path.Combine(_latestVersionDirectory, fileLocation);
 
-                    if (File.Exists(versionFileLocation))
-                        File.Delete(versionFileLocation);
+                    try
+                    {
+                        if (File.Exists(versionFileLocation))
+                        {
+                            Filesystem.AssertReadOnly(versionFileLocation);
+                            File.Delete(versionFileLocation);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        App.Logger.WriteLine(LOG_IDENT, $"Failed to delete stale mod file {versionFileLocation}");
+                        App.Logger.WriteException(LOG_IDENT, ex);
+                    }
 
                     continue;
                 }
@@ -1520,7 +1694,9 @@ namespace Bloxstrap
 
                 try
                 {
-                    var response = await App.HttpClient.GetAsync(packageUrl, HttpCompletionOption.ResponseHeadersRead, _cancelTokenSource.Token);
+                    using var response = await App.HttpClient.GetAsync(packageUrl, HttpCompletionOption.ResponseHeadersRead, _cancelTokenSource.Token);
+                    response.EnsureSuccessStatusCode();
+
                     await using var stream = await response.Content.ReadAsStreamAsync(_cancelTokenSource.Token);
                     await using var fileStream = new FileStream(package.DownloadPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Delete);
 
@@ -1625,7 +1801,31 @@ namespace Bloxstrap
             fastZip.RestoreDateTimeOnExtract = false;
             fastZip.RestoreAttributesOnExtract = false;
 
-            fastZip.ExtractZip(package.DownloadPath, packageFolder, fileFilter);
+            const int maxTries = 5;
+
+            for (int i = 1; i <= maxTries; i++)
+            {
+                try
+                {
+                    if (Directory.Exists(packageFolder))
+                        Filesystem.AssertReadOnlyDirectory(packageFolder);
+
+                    fastZip.ExtractZip(package.DownloadPath, packageFolder, fileFilter);
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    App.Logger.WriteLine(LOG_IDENT, $"Failed to extract {package.Name} ({i}/{maxTries})");
+                    App.Logger.WriteException(LOG_IDENT, ex);
+
+                    if (i >= maxTries)
+                        throw;
+
+                    // give any transient lock (antivirus, previous instance) time to release
+                    if (_cancelTokenSource.Token.WaitHandle.WaitOne(1000))
+                        return;
+                }
+            }
 
             App.Logger.WriteLine(LOG_IDENT, $"Finished extracting {package.Name}");
         }

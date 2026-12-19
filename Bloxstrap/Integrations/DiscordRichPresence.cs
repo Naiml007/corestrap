@@ -21,6 +21,11 @@ namespace Bloxstrap.Integrations
 
         private bool _visible = true;
 
+        private readonly object _presenceLock = new();
+        private bool _rpcRateLimited;
+        private bool _pendingPresenceUpdate;
+        private CancellationTokenSource? _rateLimitRetryCts;
+
         public DiscordRichPresence(ActivityWatcher activityWatcher)
         {
             const string LOG_IDENT = "DiscordRichPresence";
@@ -31,14 +36,24 @@ namespace Bloxstrap.Integrations
             _activityWatcher.OnGameLeave += (_, _) => Task.Run(() => SetCurrentGame());
             _activityWatcher.OnRPCMessage += (_, message) => ProcessRPCMessage(message);
 
+            _rpcClient.SkipIdenticalPresence = true;
+
             _rpcClient.OnReady += (_, e) =>
                 App.Logger.WriteLine(LOG_IDENT, $"Received ready from user {e.User} ({e.User.ID})");
 
             _rpcClient.OnPresenceUpdate += (_, e) =>
+            {
                 App.Logger.WriteLine(LOG_IDENT, "Presence updated");
+                lock (_presenceLock)
+                    _rpcRateLimited = false; // successful update means a previous rate limit has cleared
+            };
 
             _rpcClient.OnError += (_, e) =>
-                App.Logger.WriteLine(LOG_IDENT, $"An RPC error occurred - {e.Message}");
+            {
+                App.Logger.WriteLine(LOG_IDENT, $"An RPC error occurred - {e.Code}: {e.Message}");
+                if (IsRateLimitError(e))
+                    HandleRateLimit();
+            };
 
             _rpcClient.OnConnectionEstablished += (_, e) =>
                 App.Logger.WriteLine(LOG_IDENT, "Established connection with Discord RPC");
@@ -316,9 +331,20 @@ namespace Bloxstrap.Integrations
             _visible = visible;
 
             if (_visible)
+            {
                 UpdatePresence();
+            }
             else
+            {
+                lock (_presenceLock)
+                {
+                    _pendingPresenceUpdate = false;
+                    _rpcRateLimited = false;
+                    CancelRateLimitRetry();
+                }
+
                 _rpcClient.ClearPresence();
+            }
         }
 
         public async Task<bool> SetCurrentGame()
@@ -464,23 +490,145 @@ namespace Bloxstrap.Integrations
         public void UpdatePresence()
         {
             const string LOG_IDENT = "DiscordRichPresence::UpdatePresence";
-            
-            if (_currentPresence is null)
+
+            DiscordRPC.RichPresence? presenceToSend;
+            lock (_presenceLock)
             {
-                App.Logger.WriteLine(LOG_IDENT, $"Presence is empty, clearing");
-                _rpcClient.ClearPresence();
-                return;
+                if (_currentPresence is null)
+                {
+                    // drop stale queued retries; clearing is explicit and must always win
+                    _pendingPresenceUpdate = false;
+                    _rpcRateLimited = false;
+                    CancelRateLimitRetry();
+
+                    App.Logger.WriteLine(LOG_IDENT, $"Presence is empty, clearing");
+                    _rpcClient.ClearPresence();
+                    return;
+                }
+
+                if (!_visible)
+                    return;
+
+                // DiscordRPC v1.2.1.24 has no built-in rate-limit handling; keep only the latest desired state and resend it after cooldown.
+                if (_rpcRateLimited)
+                {
+                    _pendingPresenceUpdate = true;
+                    App.Logger.WriteLine(LOG_IDENT, "Rate limited, deferring latest presence");
+                    return;
+                }
+
+                presenceToSend = _currentPresence;
             }
 
             App.Logger.WriteLine(LOG_IDENT, $"Updating presence");
 
-            if (_visible)
-                _rpcClient.SetPresence(_currentPresence);
+            try
+            {
+                _rpcClient.SetPresence(presenceToSend);
+            }
+            catch (Exception ex)
+            {
+                App.Logger.WriteLine(LOG_IDENT, $"Failed to set presence - {ex.Message}");
+            }
+        }
+
+        private static bool IsRateLimitError(DiscordRPC.Message.ErrorMessage error)
+        {
+            if (error.Message is not null && error.Message.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            // defensive: package exposes no rate-limit code today, but future/server codes may surface as 429/44xx
+            int code = (int)error.Code;
+            return code == 429 || code == 4006 || code / 100 == 44;
+        }
+
+        private void HandleRateLimit()
+        {
+            const string LOG_IDENT = "DiscordRichPresence::HandleRateLimit";
+
+            CancellationTokenSource cts;
+
+            lock (_presenceLock)
+            {
+                _rpcRateLimited = true;
+                _pendingPresenceUpdate = true;
+
+                if (_rateLimitRetryCts != null)
+                    return; // a retry is already scheduled for the latest cached presence
+
+                cts = new CancellationTokenSource();
+                _rateLimitRetryCts = cts;
+            }
+
+            App.Logger.WriteLine(LOG_IDENT, "Rate limit reported, will retry latest presence after cooldown");
+            Task.Run(() => RetryPendingPresenceAsync(cts));
+        }
+
+        private async Task RetryPendingPresenceAsync(CancellationTokenSource cts)
+        {
+            const string LOG_IDENT = "DiscordRichPresence::RetryPendingPresenceAsync";
+
+            try
+            {
+                // Discord presence updates are rate limited to ~1 per 15s; wait one window then resend the latest cached state.
+                await Task.Delay(TimeSpan.FromSeconds(16), cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cts.Dispose();
+                return;
+            }
+
+            cts.Dispose();
+
+            bool shouldRetry;
+            lock (_presenceLock)
+            {
+                // a newer rate limit cycle replaced this one, leave its state alone
+                if (_rateLimitRetryCts != cts)
+                    return;
+
+                _rateLimitRetryCts = null;
+                _rpcRateLimited = false;
+
+                shouldRetry = _pendingPresenceUpdate;
+                _pendingPresenceUpdate = false;
+            }
+
+            if (!shouldRetry)
+                return;
+
+            App.Logger.WriteLine(LOG_IDENT, "Retrying deferred presence update");
+
+            try
+            {
+                UpdatePresence();
+            }
+            catch (Exception ex)
+            {
+                App.Logger.WriteLine(LOG_IDENT, $"Retry failed - {ex.Message}");
+            }
+        }
+
+        private void CancelRateLimitRetry()
+        {
+            if (_rateLimitRetryCts is null)
+                return;
+
+            _rateLimitRetryCts.Cancel();
+            _rateLimitRetryCts = null; // owning retry task disposes it
         }
 
         public void Dispose()
         {
             App.Logger.WriteLine("DiscordRichPresence::Dispose", "Cleaning up Discord RPC and Presence");
+            lock (_presenceLock)
+            {
+                _pendingPresenceUpdate = false;
+                _rpcRateLimited = false;
+                CancelRateLimitRetry();
+            }
+
             _rpcClient.ClearPresence();
             _rpcClient.Dispose();
             GC.SuppressFinalize(this);

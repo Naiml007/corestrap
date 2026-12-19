@@ -67,7 +67,7 @@ namespace Bloxstrap
             )
         );
 
-        private static bool _showingExceptionDialog = false;
+        private static int _showingExceptionDialog = 0;
 
         private static string? _webUrl = null;
         public static string WebUrl
@@ -107,7 +107,32 @@ namespace Bloxstrap
 
             Logger.WriteLine("App::GlobalExceptionHandler", "An exception occurred");
 
+            if (UI.Elements.Base.WpfUiWindow.TryHandleBackdropException(e.Exception))
+                return;
+
             FinalizeExceptionHandling(e.Exception);
+        }
+
+        // exceptions on non-UI threads (thread pool, async void) never reach the dispatcher handler
+        void AppDomainUnhandledExceptionHandler(object sender, UnhandledExceptionEventArgs e)
+        {
+            Logger.WriteLine("App::AppDomainUnhandledExceptionHandler", "An unhandled exception occurred");
+
+            try
+            {
+                if (e.ExceptionObject is AggregateException agg)
+                    FinalizeExceptionHandling(agg);
+                else if (e.ExceptionObject is Exception ex)
+                    FinalizeExceptionHandling(ex);
+                else
+                    Terminate(ErrorCode.ERROR_INSTALL_FAILURE);
+            }
+            catch (Exception handlerEx)
+            {
+                // never let the crash handler itself take down the process without logging (#6717)
+                Logger.WriteException("App::AppDomainUnhandledExceptionHandler", handlerEx);
+                Terminate(ErrorCode.ERROR_INSTALL_FAILURE);
+            }
         }
 
         public static void FinalizeExceptionHandling(AggregateException ex)
@@ -123,10 +148,8 @@ namespace Bloxstrap
             if (log)
                 Logger.WriteException("App::FinalizeExceptionHandling", ex);
 
-            if (_showingExceptionDialog)
+            if (Interlocked.Exchange(ref _showingExceptionDialog, 1) != 0)
                 return;
-
-            _showingExceptionDialog = true;
 
             SendLog();
 
@@ -243,6 +266,8 @@ namespace Bloxstrap
 
             base.OnStartup(e);
 
+            AppDomain.CurrentDomain.UnhandledException += AppDomainUnhandledExceptionHandler;
+
             Logger.WriteLine(LOG_IDENT, $"Starting {ProjectName} v{Version}");
 
             string userAgent = $"{ProjectName}/{Version}";
@@ -357,18 +382,28 @@ namespace Bloxstrap
 
                 Logger.WriteLine(LOG_IDENT, "Entering main logic");
                 
-                // v2.12.0 --- this is immensely dumb and i'm sorry
-                // the auto updater will expect the old version to already be present at the path
-                // but the old version is at Bloxstrap.exe and the new version will look for Corestrap.exe
-                // so we need to trick it by coping the old version over
-                if (File.Exists(Paths.ApplicationOld) && !File.Exists(Paths.Application))
-                    File.Copy(Paths.ApplicationOld, Paths.Application);
-
-                // ensure executable is in the install directory
-                if (Paths.Process != Paths.Application && !File.Exists(Paths.Application))
+                try
                 {
-                    Logger.WriteLine(LOG_IDENT, "Copying to install directory");
-                    File.Copy(Paths.Process, Paths.Application);
+                    // v2.12.0 --- this is immensely dumb and i'm sorry
+                    // the auto updater will expect the old version to already be present at the path
+                    // but the old version is at Bloxstrap.exe and the new version will look for Corestrap.exe
+                    // so we need to trick it by coping the old version over
+                    if (File.Exists(Paths.ApplicationOld) && !File.Exists(Paths.Application))
+                        File.Copy(Paths.ApplicationOld, Paths.Application);
+
+                    // ensure executable is in the install directory
+                    if (Paths.Process != Paths.Application && !File.Exists(Paths.Application))
+                    {
+                        Logger.WriteLine(LOG_IDENT, "Copying to install directory");
+                        File.Copy(Paths.Process, Paths.Application);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Logger.WriteLine(LOG_IDENT, "Failed to copy executable into install directory");
+                    Logger.WriteException(LOG_IDENT, ex);
+                    Frontend.ShowMessageBox(ex.Message, MessageBoxImage.Error);
+                    Terminate(ErrorCode.ERROR_INSTALL_FAILURE);
                 }
 
                 Logger.Initialize(LaunchSettings.UninstallFlag.Active);

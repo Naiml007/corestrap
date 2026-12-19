@@ -31,16 +31,16 @@
                 return;
             }
 
-            Directory.CreateDirectory(directory);
-
-            if (File.Exists(location))
-            {
-                WriteLine(LOG_IDENT, "Failed to initialize because log file already exists");
-                return;
-            }
-
             try
             {
+                Directory.CreateDirectory(directory);
+
+                if (File.Exists(location))
+                {
+                    WriteLine(LOG_IDENT, "Failed to initialize because log file already exists");
+                    return;
+                }
+
                 _filestream = File.Open(location, FileMode.Create, FileAccess.Write, FileShare.Read);
             }
             catch (IOException)
@@ -80,7 +80,18 @@
             if (Paths.Initialized && Directory.Exists(Paths.Logs))
             {
                 const int maxLogs = 15;
-                FileInfo[] logs = new DirectoryInfo(Paths.Logs).GetFiles();
+                FileInfo[] logs;
+
+                try
+                {
+                    logs = new DirectoryInfo(Paths.Logs).GetFiles();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    WriteLine(LOG_IDENT, "Failed to enumerate old log files");
+                    WriteException(LOG_IDENT, ex);
+                    return;
+                }
 
                 if (logs.Length <= maxLogs)
                     return;
@@ -135,9 +146,18 @@
             try
             {
                 await _semaphore.WaitAsync();
-                await _filestream!.WriteAsync(Encoding.UTF8.GetBytes($"{message}\r\n"));
 
-                _ = _filestream.FlushAsync();
+                try
+                {
+                    await _filestream!.WriteAsync(Encoding.UTF8.GetBytes($"{message}\r\n"));
+
+                    _ = _filestream.FlushAsync();
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    // a failed log write must never take down the app
+                    Debug.WriteLine(ex);
+                }
             }
             finally
             {
